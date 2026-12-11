@@ -10,6 +10,7 @@ __all__ = [
     "HierarchicalPanelPrior",
     "DiffusePanelExogenousPrior",
     "normalize_prior_params",
+    "minnesota_mean",
     "ar1_residual_std",
     "nw_conjugate_moments",
     "nw_log_marginal_likelihood",
@@ -42,10 +43,44 @@ def normalize_prior_params(prior_params=None):
     return params
 
 
+def minnesota_mean(mn_mean, n_endo, names=None):
+    """
+    Prior mean of the first own lag, one value per variable, as an (n,) array.
+
+    ``mn_mean`` may be a scalar (same mean for every variable, the historical
+    behaviour), a sequence of length ``n_endo``, or a dict ``{name: value}``
+    (needs ``names``; variables left out keep the default 1). A typical use is
+    1 for series in levels and 0, or a value in between, for stationary ones.
+    """
+    if isinstance(mn_mean, dict):
+        if names is None:
+            raise ValueError("A dict mn_mean needs the variable names; pass it through "
+                             "BayesianVAR or give a vector.")
+        names = [str(v) for v in names]
+        out = np.full(n_endo, float(PRIOR_DEFAULTS["mn_mean"]))
+        for key, val in mn_mean.items():
+            if str(key) not in names:
+                raise ValueError(f"Unknown variable {key!r} in mn_mean; expected one of {names}.")
+            out[names.index(str(key))] = float(val)
+        return out
+    arr = np.asarray(mn_mean, dtype=float)
+    if arr.ndim == 0:
+        return np.full(n_endo, float(arr))
+    arr = arr.ravel()
+    if arr.size != n_endo:
+        raise ValueError(f"mn_mean must be a scalar, a dict or a vector of length {n_endo}; "
+                         f"got {arr.size} values.")
+    return arr.copy()
+
+
 def MinnesotaPrior(yy, XX, lags, ncoeff_eq, prior_params=None, b_exo=None):
-    """Compute the Minnesota prior using a parameter dictionary, supporting block exogeneity."""
+    """Compute the Minnesota prior using a parameter dictionary, supporting block exogeneity.
+
+    ``mn_mean`` (prior mean of the first own lag) may be a scalar or a vector
+    with one value per variable; see :func:`minnesota_mean`.
+    """
     prior_params = normalize_prior_params(prior_params)
-    mn_mean = prior_params.get("mn_mean", 1)
+    mn_mean = minnesota_mean(prior_params.get("mn_mean", 1), yy.shape[1])
     lambda1 = prior_params.get("lambda1", 0.2)
     lambda2 = prior_params.get("lambda2", 0.5)
     lambda3 = prior_params.get("lambda3", 1)
@@ -62,7 +97,7 @@ def MinnesotaPrior(yy, XX, lags, ncoeff_eq, prior_params=None, b_exo=None):
     # Prior mean
     B0 = np.zeros((ncoeff_eq, N))
     for i in range(N):
-        B0[i, i] = mn_mean
+        B0[i, i] = mn_mean[i]
     b0 = B0.flatten(order="F")
 
     # Prior variance matrix H
@@ -157,9 +192,10 @@ def nw_conjugate_moments(yy, XX, lags, n_endo, prior_params):
     -----
     The Kronecker structure ties shrinkage across equations, so the
     own-versus-cross asymmetry ``lambda2`` of the sampling prior cannot be
-    represented here (Kadiyala & Karlsson, 1997); only ``mn_mean``, ``lambda1``
-    (overall tightness), ``lambda3`` (lag decay) and ``lambda4`` (deterministic /
-    exogenous looseness) enter. Variance of the coefficient on lag ``l`` of
+    represented here (Kadiyala & Karlsson, 1997); only ``mn_mean`` (scalar or one
+    value per variable: the prior mean matrix is free under the Kronecker
+    structure), ``lambda1`` (overall tightness), ``lambda3`` (lag decay) and
+    ``lambda4`` (deterministic / exogenous looseness) enter. Variance of the coefficient on lag ``l`` of
     variable ``j`` in any equation ``i`` is
     ``Sigma_ii * lambda1^2 / (l^(2*lambda3) * sigma_j^2)``, with
     ``E[Sigma_ii] = sigma_i^2``.
@@ -170,7 +206,7 @@ def nw_conjugate_moments(yy, XX, lags, n_endo, prior_params):
     ``nu0`` (scalar) and ``sigma`` (n,).
     """
     prior_params = normalize_prior_params(prior_params)
-    mn_mean = prior_params.get("mn_mean", 1)
+    mn_mean = minnesota_mean(prior_params.get("mn_mean", 1), n_endo)
     lambda1 = prior_params.get("lambda1", 0.2)
     lambda3 = prior_params.get("lambda3", 1)
     lambda4 = prior_params.get("lambda4", 1e5)
@@ -188,7 +224,7 @@ def nw_conjugate_moments(yy, XX, lags, n_endo, prior_params):
 
     B0 = np.zeros((k, n_endo))
     for i in range(n_endo):
-        B0[i, i] = mn_mean
+        B0[i, i] = mn_mean[i]
 
     nu0 = n_endo + 2
     S0 = np.diag(sigma ** 2) * (nu0 - n_endo - 1)

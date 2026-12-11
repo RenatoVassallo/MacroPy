@@ -18,6 +18,7 @@ from .priors import (
     NormalDiffusePrior,
     nw_conjugate_moments,
     nw_log_marginal_likelihood,
+    minnesota_mean,
 )
 from .plots import (
     generate_coeff_plot,
@@ -55,6 +56,9 @@ class BayesianVAR:
         covid_n_free: int = 3,
         seed: Optional[int] = None,
         progress: bool = True,
+        stationary: bool = True,
+        max_root: Optional[float] = None,
+        max_draw_attempts: int = 10_000,
     ):
 
         """
@@ -86,7 +90,14 @@ class BayesianVAR:
 
         prior_params (dict): Dictionary of hyperparameters for the chosen prior.
                 Default for Minnesota:
-                    - mn_mean: Prior mean on first own lag
+                    - mn_mean: Prior mean on first own lag. A scalar (default
+                      1, every variable), a vector with one value per variable
+                      or a dict {column: value} (columns left out keep 1):
+                      typically 1 for series in levels and 0, or a value in
+                      between, for stationary ones. It sets the prior mean of
+                      every prior_type and of the conjugate Normal-Wishart
+                      moments behind log_marginal_likelihood,
+                      select_hyperparameters and the COVID scale estimation.
                     - lambda1: Own lag shrinkage (``lambda1``..``lambda4`` are accepted as aliases;
                       unknown keys raise a ValueError)
                     - lambda2: Cross lag shrinkage
@@ -107,6 +118,18 @@ class BayesianVAR:
                 Both work with every prior_type (they are data augmentation)
                 and with the COVID modes; the pseudo-observations are built
                 from the pre-sample means and enter estimation unweighted.
+                ``soc`` may also be given per variable, as a vector or a dict
+                {column: tightness}: None, inf or values >= 1e4 exclude a
+                variable (in a dict, columns left out are excluded), so the
+                unit-root belief applies only to the series in levels. Each
+                SOC row involves a single variable, so dropping it leaves the
+                other equations untouched. ``dio`` stays a scalar: it is one
+                co-persistence row seen by every equation, and removing a
+                variable from it would pull the intercepts of the excluded
+                equations instead of freeing them. The dummies do not read
+                mn_mean (as in 0.3.3, every included variable is pushed toward
+                a unit root); with a vector mn_mean below 1 for some variable
+                and a scalar soc, a warning suggests the per-variable form.
                 Optional steady-state (mean-adjusted) prior, Villani (2009,
                 Journal of Applied Econometrics):
                     - ss_mean: prior means m0 of the unconditional mean mu,
@@ -200,6 +223,28 @@ class BayesianVAR:
             calls to the same method are idempotent. None (default) keeps
             non-deterministic behavior.
 
+        stationary : bool, default=True
+            True keeps only coefficient draws whose companion roots are all
+            inside the unit circle (redrawing until one is), the behavior of
+            0.3.3. False accepts every draw, which is what a VAR with series in
+            levels needs: a Minnesota prior centered on a unit root combined
+            with the stationarity filter pushes the largest root below one and
+            makes the implied growth fade with the horizon.
+
+        max_root : float, optional
+            Explicit bound on the modulus of the companion roots, used whatever
+            `stationary` says (for example 1.01, the usual way to rule out only
+            explosive draws). None means 1 when ``stationary=True`` and no bound
+            when ``stationary=False``.
+
+        max_draw_attempts : int, default=10000
+            Proposals allowed per Gibbs sweep before giving up with a
+            RuntimeError (the loop used to be unbounded). After sampling,
+            ``acceptance_rate`` is the share of proposals accepted by the bound,
+            ``stable_share`` the share of proposals with every root inside the
+            unit circle (both over all sweeps, burn-in included) and
+            ``max_root_draws`` the largest root modulus of each retained draw.
+
         Examples
         --------
         >>> from MacroPy import BayesianVAR
@@ -240,8 +285,22 @@ class BayesianVAR:
         # Copy: the default dict is shared across instances and must never be
         # mutated in place (select_hyperparameters updates it per instance).
         self.prior_params = normalize_prior_params(prior_params)
+        self._resolve_mn_mean(self.prior_params, warn=True)
         self.b_exo = b_exo
         self.seed = seed
+        if max_root is not None and not max_root > 0:
+            raise ValueError("max_root must be positive (or None).")
+        if int(max_draw_attempts) < 1:
+            raise ValueError("max_draw_attempts must be at least 1.")
+        self.stationary = bool(stationary)
+        self.max_root = max_root
+        self.max_draw_attempts = int(max_draw_attempts)
+        # Bound on the companion roots applied to every draw (None = no filter).
+        self.root_bound = (float(max_root) if max_root is not None
+                           else (1.0 if self.stationary else None))
+        self.acceptance_rate = None
+        self.stable_share = None
+        self.max_root_draws = None
         self.progress = progress
         self.figures = {}   # figures from the last plot_* calls
         self.post_draws = post_draws
@@ -294,6 +353,11 @@ class BayesianVAR:
             self.ss_m0, self.ss_sd0 = self._parse_ss_prior(y)
             # mu replaces the constant; the regression has no deterministic block
             self.constant = False
+            if self.root_bound is None or self.root_bound > 1.0:
+                warnings.warn(
+                    "With unit or explosive roots allowed, the unconditional mean mu of the "
+                    "steady-state prior is not identified by the data for the variables "
+                    "with a unit root: their mu follows ss_mean.", UserWarning, stacklevel=2)
 
         # --- COVID treatment setup -------------------------------------------
         if covid_mode not in (None, "lenza-primiceri", "dummies"):
@@ -427,6 +491,46 @@ class BayesianVAR:
             raise ValueError("ss_sd must be strictly positive.")
         return m0, sd0
 
+    def _resolve_mn_mean(self, params: dict, warn: bool = False) -> dict:
+        """Turn a dict or vector ``mn_mean`` into an (n,) array in place; a
+        scalar is left untouched (so earlier models see the same values).
+        With ``warn``, flags a scalar ``soc`` that would impose a unit root on
+        a variable whose Minnesota mean is below one."""
+        spec = params.get("mn_mean", 1)
+        if not isinstance(spec, dict) and np.ndim(spec) == 0:
+            return params
+        params["mn_mean"] = minnesota_mean(spec, self.n_endo, list(map(str, self.names)))
+        soc = params.get("soc")
+        if (warn and soc is not None and not isinstance(soc, dict) and np.ndim(soc) == 0
+                and float(soc) < self._SOC_DIO_OFF and np.any(params["mn_mean"] < 1)):
+            low = [str(v) for v, m in zip(self.names, params["mn_mean"]) if m < 1]
+            warnings.warn(
+                f"A scalar soc pushes every variable toward a unit root, including "
+                f"{low}, whose mn_mean is below 1; give soc per variable (None for "
+                f"those) to keep it on the series in levels only.", UserWarning, stacklevel=3)
+        return params
+
+    def _soc_tightness(self, spec) -> np.ndarray:
+        """Per-variable SOC tightness from a vector or dict: inf = excluded."""
+        n = self.n_endo
+        names = list(map(str, self.names))
+        if isinstance(spec, dict):
+            out = np.full(n, np.inf)
+            for key, val in spec.items():
+                if str(key) not in names:
+                    raise ValueError(f"Unknown variable {key!r} in soc; expected one of {names}.")
+                out[names.index(str(key))] = np.inf if val is None else float(val)
+        else:
+            vals = list(np.ravel(np.asarray(spec, dtype=object)))
+            if len(vals) != n:
+                raise ValueError(f"soc must be a scalar, a dict or a vector of length {n}; "
+                                 f"got {len(vals)} values.")
+            out = np.array([np.inf if v is None else float(v) for v in vals])
+        if np.any(out <= 0):
+            raise ValueError("prior_params['soc'] must be positive (None or inf to exclude).")
+        out[out >= self._SOC_DIO_OFF] = np.inf
+        return out
+
     # Hyperparameter values at or above this threshold (or None) switch the
     # corresponding dummy prior off entirely. The pure marginal-likelihood
     # ratio does not converge to the no-dummy value as the tightness goes to
@@ -454,8 +558,9 @@ class BayesianVAR:
 
         Both are divided by the hyperparameter: small = tight, large = loose,
         1 = the Giannone-Lenza-Primiceri (2015) default, and values >=
-        ``_SOC_DIO_OFF`` (or None / absent) disable the prior. Returns
-        ``(Yd, Xd)`` with zero rows when both are off.
+        ``_SOC_DIO_OFF`` (or None / absent) disable the prior. A per-variable
+        ``soc`` (vector or dict) keeps only the rows of the included variables.
+        Returns ``(Yd, Xd)`` with zero rows when both are off.
         """
         params = self.prior_params if params is None else params
         ybar0 = self.ybar0 if ybar0 is None else ybar0
@@ -466,19 +571,38 @@ class BayesianVAR:
             v = params.get(key, None)
             if v is None:
                 return None
+            if isinstance(v, dict) or np.ndim(v) > 0:
+                raise ValueError(
+                    f"prior_params['{key}'] must be a scalar: the dummy-initial-observation "
+                    "prior is a single co-persistence row seen by every equation, so it has "
+                    "no per-variable version (soc does).")
             v = float(v)
             if v <= 0:
                 raise ValueError(f"prior_params['{key}'] must be positive.")
             return v if v < self._SOC_DIO_OFF else None
 
-        mu = active("soc")
-        if mu is not None:
-            Yd = np.diag(ybar0 / mu)
-            Xd = np.zeros((n, k))
-            for lag in range(1, p + 1):
-                Xd[np.arange(n), (lag - 1) * n + np.arange(n)] = ybar0 / mu
-            blocks_y.append(Yd)
-            blocks_x.append(Xd)
+        soc = params.get("soc", None)
+        if soc is not None and (isinstance(soc, dict) or np.ndim(soc) > 0):
+            mu_i = self._soc_tightness(soc)
+            rows = np.flatnonzero(np.isfinite(mu_i))
+            if rows.size:
+                vals = ybar0[rows] / mu_i[rows]
+                Yd = np.zeros((rows.size, n))
+                Yd[np.arange(rows.size), rows] = vals
+                Xd = np.zeros((rows.size, k))
+                for lag in range(1, p + 1):
+                    Xd[np.arange(rows.size), (lag - 1) * n + rows] = vals
+                blocks_y.append(Yd)
+                blocks_x.append(Xd)
+        else:
+            mu = active("soc")
+            if mu is not None:
+                Yd = np.diag(ybar0 / mu)
+                Xd = np.zeros((n, k))
+                for lag in range(1, p + 1):
+                    Xd[np.arange(n), (lag - 1) * n + np.arange(n)] = ybar0 / mu
+                blocks_y.append(Yd)
+                blocks_x.append(Xd)
 
         delta = active("dio")
         if delta is not None:
@@ -683,6 +807,42 @@ class BayesianVAR:
         """Reshape vectorized beta into coefficient matrix."""
         return beta_vec.reshape((ncoeff_eq, N), order='F')
 
+    def _draw_coefficients(self, rng, M_post, V_post, sweep):
+        """
+        One coefficient draw, redrawn until every companion root lies below
+        ``root_bound`` (accepted at once when there is no bound).
+
+        With the default bound of 1 this consumes the generator exactly as
+        the unbounded loop of 0.3.3 did (one multivariate normal per proposal,
+        accepted when all roots are inside the unit circle), so seeded draws
+        are unchanged. Returns ``(beta_vec, B, largest root modulus)``.
+        """
+        n, p = self.n_endo, self.lags
+        for _ in range(self.max_draw_attempts):
+            beta_vec = rng.multivariate_normal(mean=M_post, cov=V_post)
+            B = self.reshape_beta(beta_vec, self.ncoeff_eq, n)
+            root = float(np.max(np.abs(eigvals(self.build_companion_matrix(B, n, p)))))
+            self._n_proposed += 1
+            self._n_stable += bool(root < 1.0)
+            if self.root_bound is None or root < self.root_bound:
+                return beta_vec, B, root
+        share = self._n_stable / self._n_proposed
+        raise RuntimeError(
+            f"No coefficient draw with every companion root below {self.root_bound:g} after "
+            f"{self.max_draw_attempts} attempts (sweep {sweep + 1} of {self.post_draws}; "
+            f"{share:.1%} of all proposals so far were stationary). The posterior puts its "
+            "mass at or beyond a unit root: use stationary=False, a larger max_root or more "
+            "max_draw_attempts.")
+
+    def _start_root_counts(self):
+        self._n_proposed = 0
+        self._n_stable = 0
+
+    def _finish_root_counts(self, roots):
+        self.acceptance_rate = self.post_draws / self._n_proposed
+        self.stable_share = self._n_stable / self._n_proposed
+        self.max_root_draws = np.asarray(roots[self.burnin:])
+
     def _sample_posterior_ss(self, plot_coefficients: bool = False) -> dict:
         """
         Gibbs sampler for the steady-state (mean-adjusted) BVAR of Villani
@@ -721,8 +881,10 @@ class BayesianVAR:
         mu = self.y[p:].mean(axis=0)               # start at the sample mean
         self.beta_draws, self.Sigma_draws = [], []
         self.resid_draws, self.mu_draws = [], []
+        self._start_root_counts()
+        roots = []
 
-        for _ in tqdm(range(self.post_draws), desc="Sampling Posterior", disable=not self.progress):
+        for sweep in tqdm(range(self.post_draws), desc="Sampling Posterior", disable=not self.progress):
             # --- block 1: (B, Sigma) | mu on the demeaned system -------------
             ytil = self.y - mu
             yy_t, XX_t = prepare_data(ytil, p, False, False, None)
@@ -741,12 +903,8 @@ class BayesianVAR:
             V_post = inv(invH + np.kron(Sigma_inv, XtX))
             M_post = V_post @ (invH @ b_prior + np.kron(Sigma_inv, XtX) @ b_ols)
 
-            while True:
-                beta_vec = rng.multivariate_normal(mean=M_post, cov=V_post)
-                B = self.reshape_beta(beta_vec, self.ncoeff_eq, n)
-                Bcomp = self.build_companion_matrix(B, n, p)
-                if self.is_stable(Bcomp):
-                    break
+            beta_vec, B, root = self._draw_coefficients(rng, M_post, V_post, sweep)
+            roots.append(root)
 
             resid = yy_t - XX_t @ B
 
@@ -781,6 +939,7 @@ class BayesianVAR:
         self.Sigma_draws = np.array(self.Sigma_draws[self.burnin:])
         self.resid_draws = np.array(self.resid_draws[self.burnin:])
         self.mu_draws = np.array(self.mu_draws[self.burnin:])
+        self._finish_root_counts(roots)
 
         if plot_coefficients:
             print("Note: plot_coefficients is not available under the "
@@ -797,7 +956,11 @@ class BayesianVAR:
         """
         Draw posterior samples for VAR coefficients and variance-covariance matrix.
 
-        Ensures draws are stable (companion eigenvalues < 1).
+        By default every coefficient draw is redrawn until its companion
+        eigenvalues are all inside the unit circle; ``stationary=False`` or
+        ``max_root`` change that bound, and ``max_draw_attempts`` caps the
+        proposals per sweep. ``acceptance_rate``, ``stable_share`` and
+        ``max_root_draws`` are set afterwards.
 
         Under the steady-state prior (Villani, 2009) the sampler alternates a
         (B, Sigma) | mu block on data demeaned at the current mu draw with the
@@ -820,8 +983,10 @@ class BayesianVAR:
         self.beta_draws = []
         self.Sigma_draws = []
         self.resid_draws = []
+        self._start_root_counts()
+        roots = []
 
-        for _ in tqdm(range(self.post_draws), desc="Sampling Posterior", disable=not self.progress):
+        for sweep in tqdm(range(self.post_draws), desc="Sampling Posterior", disable=not self.progress):
             Sigma_inv = inv(Sigma) if self.prior_type in [2, 3] else inv(Sigma_ols)
             invH = inv(H_prior)
 
@@ -829,13 +994,9 @@ class BayesianVAR:
             V_post = inv(invH + np.kron(Sigma_inv, XtX))
             M_post = V_post @ (invH @ b_prior + np.kron(Sigma_inv, XtX) @ b_ols)
 
-            # Draw stable beta
-            while True:
-                beta_vec = rng.multivariate_normal(mean=M_post, cov=V_post)
-                B = self.reshape_beta(beta_vec, self.ncoeff_eq, self.n_endo)
-                Bcomp = self.build_companion_matrix(B, self.n_endo, self.lags)
-                if self.is_stable(Bcomp):
-                    break
+            # Draw beta, within the root bound (stable by default)
+            beta_vec, B, root = self._draw_coefficients(rng, M_post, V_post, sweep)
+            roots.append(root)
 
             # Reduced-form residuals (unweighted, user-facing)
             resid = self.yy - self.XX @ B
@@ -865,6 +1026,7 @@ class BayesianVAR:
         self.beta_draws = np.array(self.beta_draws[self.burnin:])
         self.Sigma_draws = np.array(self.Sigma_draws[self.burnin:])
         self.resid_draws = np.array(self.resid_draws[self.burnin:])
+        self._finish_root_counts(roots)
 
         # Optional: plot coefficient draws
         if plot_coefficients:
@@ -1662,6 +1824,7 @@ class BayesianVAR:
                 "per-equation block exogeneity (`b_exo`) is not representable."
             )
         params = self.prior_params if prior_params is None else prior_params
+        params = self._resolve_mn_mean(dict(params))
         moments = nw_conjugate_moments(self.yy, self.XX, self.lags,
                                        self.n_endo, params)
         w = self.obs_weights if self._covid_active else None
@@ -1747,6 +1910,12 @@ class BayesianVAR:
                 "requires asymmetric own/cross shrinkage, which has no analytic "
                 "marginal likelihood."
             )
+        for name in ("soc", "dio"):
+            spec = self.prior_params.get(name)
+            if name in select and spec is not None and (isinstance(spec, dict) or np.ndim(spec) > 0):
+                raise ValueError(
+                    f"{name} is given per variable; select_hyperparameters searches a "
+                    f"scalar {name}. Keep the vector fixed or start from a scalar.")
         default_bounds = {"lambda1": (0.01, 5.0), "lambda3": (0.1, 5.0),
                           "lambda4": (1.0, 1e6),
                           "soc": (0.1, 10.0), "dio": (0.1, 10.0)}

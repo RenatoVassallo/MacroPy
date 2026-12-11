@@ -6,6 +6,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-11
+
+### Added
+- `BayesianVAR(stationary=True, max_root=None, max_draw_attempts=10000)`, new
+  arguments at the end of the constructor. `stationary=False` accepts every
+  coefficient draw, which VARs with series in levels need: combined with a
+  Minnesota prior centered on a unit root, the stationarity filter pushes the
+  largest root below one and makes forecast growth fade with the horizon.
+  `max_root` is an explicit bound on the modulus of the companion roots (for
+  example 1.01, to rule out only explosive draws). The redraw loop of both
+  samplers (with and without the steady-state prior) is now bounded by
+  `max_draw_attempts` per sweep and raises a RuntimeError that reports the
+  share of stationary proposals when it runs out. After sampling,
+  `acceptance_rate`, `stable_share` (share of proposals with every root inside
+  the unit circle) and `max_root_draws` (largest root of each retained draw)
+  describe how much the bound cut. The summary shows the bound.
+- `prior_params["mn_mean"]` accepts a vector with one value per variable or a
+  dict `{column: value}` (columns left out keep 1), e.g. 1 for series in levels
+  and 0 for stationary ones. It reaches the three prior types and the conjugate
+  Normal-Wishart moments, so `log_marginal_likelihood`,
+  `select_hyperparameters` and the Lenza-Primiceri COVID scales use it too.
+  New helper `minnesota_mean` (exported) resolves the three forms.
+- `prior_params["soc"]` accepts a vector or a dict of per-variable tightness;
+  None, inf or values >= 1e4 exclude a variable (in a dict, columns left out are
+  excluded). Only the rows of the included variables enter, so the unit-root
+  belief can be confined to the series in levels. A constant vector gives the
+  same draws as the scalar. `select_hyperparameters` keeps a per-variable `soc`
+  fixed (asking it to search one raises).
+
+### Changed
+- A scalar `soc` combined with a vector `mn_mean` that has entries below one
+  warns, since the dummies push every variable toward a unit root. The SOC rows
+  do not read `mn_mean` (as before), so scalar results are unchanged.
+- The steady-state prior warns when unit or explosive roots are allowed: the
+  unconditional mean is then not identified by the data for a variable with a
+  unit root and follows `ss_mean`.
+
+### Notes
+- `dio` stays a scalar and a vector raises a ValueError: the
+  dummy-initial-observation prior is one co-persistence row seen by every
+  equation, and taking a variable out of it would pull the excluded equations'
+  intercepts rather than free them.
+- With every new option at its default and the same seed, `beta_draws` and
+  `Sigma_draws` are bit-identical to 0.3.3 (one draw per proposal, accepted when
+  all roots are inside the unit circle). `tests/test_bvar_nonstationary.py`
+  checks five configurations (the three prior types, Lenza-Primiceri COVID
+  scaling, block exogeneity, SOC/DIO, scalar `mn_mean` below one and the
+  steady-state sampler) against draws frozen from the 0.3.3 tag by
+  `scripts/bvar_reference_draws.py`; the check runs on the platform that
+  produced the reference (darwin arm64) and skips elsewhere.
+- Forecasts, conditional forecasts, IRFs, FEVD and the historical
+  decomposition needed no change for non-stationary draws (finite horizons,
+  no unconditional moments); tests cover them with COVID scaling and block
+  exogeneity.
+
 ## [0.3.3] - 2026-10-23
 
 ### Added

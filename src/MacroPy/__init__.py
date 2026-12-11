@@ -22,7 +22,7 @@ from .data_handling import (
 )
 from .priors import (
     MinnesotaPrior, NormalWishartPrior, NormalDiffusePrior, HierarchicalPanelPrior,
-    DiffusePanelExogenousPrior, normalize_prior_params, ar1_residual_std,
+    DiffusePanelExogenousPrior, normalize_prior_params, minnesota_mean, ar1_residual_std,
     nw_conjugate_moments, nw_log_marginal_likelihood, PRIOR_DEFAULTS, PRIOR_KEYS,
 )
 from .summary import (
@@ -76,7 +76,7 @@ __all__ = [
     "prepare_data", "estimate_ols", "prepare_panel_unit_data", "prepare_panel_data",
     "coefficients_by_lag",
     "MinnesotaPrior", "NormalWishartPrior", "NormalDiffusePrior", "HierarchicalPanelPrior",
-    "DiffusePanelExogenousPrior", "normalize_prior_params", "ar1_residual_std",
+    "DiffusePanelExogenousPrior", "normalize_prior_params", "minnesota_mean", "ar1_residual_std",
     "nw_conjugate_moments", "nw_log_marginal_likelihood", "PRIOR_DEFAULTS", "PRIOR_KEYS",
     "generate_summary", "generate_uc_summary", "generate_tvarsv_summary",
     "generate_tvar_summary", "generate_tvpvar_summary",

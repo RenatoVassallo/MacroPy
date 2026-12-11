@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from importlib.metadata import PackageNotFoundError, version
 
@@ -140,11 +141,27 @@ Version {__version__}
         if getattr(settings, "n_soc_dio", 0) > 0:
             pp = settings.prior_params
             parts = []
-            if pp.get("soc") is not None:
-                parts.append(f"sum-of-coefficients (mu = {pp['soc']:g})")
+            soc = pp.get("soc")
+            if soc is not None and (isinstance(soc, dict) or np.ndim(soc) > 0):
+                mu_i = settings._soc_tightness(soc)
+                shown = ", ".join(f"{name}: {m:g}" for name, m in zip(settings.names, mu_i)
+                                  if np.isfinite(m))
+                parts.append(f"sum-of-coefficients ({shown})")
+            elif soc is not None:
+                parts.append(f"sum-of-coefficients (mu = {soc:g})")
             if pp.get("dio") is not None:
                 parts.append(f"dummy-initial-observation (delta = {pp['dio']:g})")
             summary += f"- **Dummy Priors**: {' + '.join(parts)}\n"
+        pp_all = getattr(settings, "prior_params", None)
+        mn = pp_all.get("mn_mean") if isinstance(pp_all, dict) else None
+        if mn is not None and np.ndim(mn) > 0:
+            shown = ", ".join(f"{name}: {m:g}" for name, m in zip(settings.names, mn))
+            summary += f"- **Minnesota Prior Mean**: {shown}\n"
+        if hasattr(settings, "root_bound"):
+            bound = settings.root_bound
+            text = ("none (unit and explosive roots allowed)" if bound is None
+                    else f"companion roots below {bound:g}")
+            summary += f"- **Stability Bound**: {text}\n"
         if getattr(settings, "seed", None) is not None:
             summary += f"- **Random Seed**: {settings.seed}\n"
 

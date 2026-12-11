@@ -14,6 +14,11 @@ Bayesian macroeconometrics toolbox (src layout, `src/MacroPy/`). Python >=3.11,<
   `tests/test_bvar_production.py`), tidy `forecast_frame()` /
   `conditional_forecast_frame()`, GLP (2015) `select_hyperparameters()`, `seed`
   for reproducibility.
+  `stationary=False` / `max_root` / `max_draw_attempts` (bounded redraw loop;
+  `acceptance_rate`, `stable_share`, `max_root_draws`); `mn_mean` and `soc`
+  per variable (vector or dict; `dio` scalar only). Default draws are pinned
+  bit for bit to 0.3.3 by `tests/data/bvar_reference_draws.npz`
+  (`scripts/bvar_reference_draws.py`, darwin arm64 only).
 - `src/MacroPy/tvarsv.py` — `ThresholdVARSV`: Alessandri & Mumtaz (2019)
   threshold VAR with stochastic volatility; GIRFs by regime; plots in
   `plots_tvarsv.py`.
